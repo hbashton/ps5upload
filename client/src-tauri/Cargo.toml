@@ -4,7 +4,7 @@ version = "13.0.9"
 description = "The all-in-one PS5 companion app."
 license = "GPL-3.0-or-later"
 edition = "2021"
-rust-version = "1.87"  # is_multiple_of (engine crates it links); CI builds on stable
+rust-version = "1.88"  # Frakt's iOS NSURLSession transport; CI builds on stable
 
 [lib]
 name = "ps5upload_desktop_lib"
@@ -151,6 +151,9 @@ jni = "0.21"
 # (commands/system_bars.rs focus_webview). Already in the tree through wry.
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
+# Use Apple's URLSession for engine HTTP on iOS. Release-mode raw-socket HTTP
+# has reported errno 65 while system HTTP works (flutter/flutter#171197).
+frakt = { git = "https://github.com/necessary-nu/frakt", rev = "a334d1dd8cdc6d96bae90c15221e26af88359935", default-features = false, features = ["backend-foundation"] }
 # Remote Play captures into Photos (commands/save_photos.rs): the completion blocks. Already in
 # the tree through objc2's AppKit/UIKit crates.
 block2 = "0.6"

@@ -392,10 +392,23 @@ async fn engine_send_bytes(ip: &str, port: u16, bytes: Vec<u8>, opts: &SendOptio
     if let Some(v) = &opts.app_version {
         query.push(("app_version", v.clone()));
     }
+    let query = query
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                crate::commands::ps5_engine::urlencoding(key),
+                crate::commands::ps5_engine::urlencoding(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
     let sent = client
-        .post(url)
-        .query(&query)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .post(format!("{url}?{query}"))
+        .header(
+            crate::engine_http::header::CONTENT_TYPE,
+            "application/octet-stream",
+        )
         .body(bytes)
         .send()
         .await;
@@ -422,10 +435,12 @@ async fn engine_send_path(ip: &str, port: u16, path: &str, opts: &SendOptions) -
     engine_reply(client.post(url).json(&body).send().await).await
 }
 
-async fn engine_reply(sent: Result<reqwest::Response, reqwest::Error>) -> EngineSend {
+async fn engine_reply(
+    sent: Result<crate::engine_http::Response, crate::engine_http::Error>,
+) -> EngineSend {
     let resp = match sent {
         Ok(r) => r,
-        Err(e) if e.is_timeout() => {
+        Err(e) if crate::engine_http::is_timeout(&e) => {
             // The engine took it and is still at it: not a reason to send a second one.
             return EngineSend::Done(serde_json::json!({
                 "ok": false,
@@ -435,7 +450,9 @@ async fn engine_reply(sent: Result<reqwest::Response, reqwest::Error>) -> Engine
         Err(e) => return EngineSend::Unreachable(crate::engine_http::error_chain(&e)),
     };
     let code = resp.status();
-    if code == reqwest::StatusCode::NOT_FOUND || code == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+    if code == crate::engine_http::StatusCode::NOT_FOUND
+        || code == crate::engine_http::StatusCode::METHOD_NOT_ALLOWED
+    {
         return EngineSend::NoRoute;
     }
     let text = resp.text().await.unwrap_or_default();
@@ -537,7 +554,7 @@ pub async fn payload_send_check(ip: String, path: String, port: Option<u16>) -> 
     let Ok(resp) = client.post(url).json(&body).send().await else {
         return serde_json::json!({ "ok": true });
     };
-    if resp.status() != reqwest::StatusCode::CONFLICT {
+    if resp.status() != crate::engine_http::StatusCode::CONFLICT {
         return serde_json::json!({ "ok": true });
     }
     let reason = resp

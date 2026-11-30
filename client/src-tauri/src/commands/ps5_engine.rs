@@ -32,8 +32,8 @@ type JsonValue = serde_json::Value;
 ///
 /// Long-running destructive endpoints (fs_delete, fs_copy, fs_move) go
 /// through `http_client_long` instead — see its rationale below.
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+fn http_client() -> &'static crate::engine_http::Client {
+    static CLIENT: OnceLock<crate::engine_http::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         crate::engine_http::engine_client_builder()
             .connect_timeout(Duration::from_secs(2))
@@ -57,8 +57,8 @@ fn http_client() -> &'static reqwest::Client {
 /// a timeout (eventually) rather than hanging forever. The
 /// connect_timeout stays short — if the local sidecar isn't there,
 /// fail fast regardless of which endpoint family.
-fn http_client_long() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+fn http_client_long() -> &'static crate::engine_http::Client {
+    static CLIENT: OnceLock<crate::engine_http::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         crate::engine_http::engine_client_builder()
             .connect_timeout(Duration::from_secs(2))
@@ -69,7 +69,7 @@ fn http_client_long() -> &'static reqwest::Client {
 }
 
 /// A request that never got an answer, with every underlying cause.
-fn request_failed(e: &reqwest::Error) -> String {
+fn request_failed(e: &crate::engine_http::Error) -> String {
     format!(
         "engine request failed: {}",
         crate::engine_http::error_chain(e)
@@ -80,7 +80,9 @@ fn request_failed(e: &reqwest::Error) -> String {
 /// first so error responses can include the engine's own diagnostic (e.g., "payload rejected
 /// FS_LIST_VOLUMES: ..."), and so a 4xx/5xx with an empty or non-JSON body doesn't collapse into
 /// "engine returned invalid JSON", which hides the status the user needs to debug.
-async fn send(request: reqwest::RequestBuilder) -> Result<(reqwest::StatusCode, String), String> {
+async fn send(
+    request: crate::engine_http::RequestBuilder,
+) -> Result<(crate::engine_http::StatusCode, String), String> {
     let resp = request.send().await.map_err(|e| request_failed(&e))?;
     let status = resp.status();
     let body = resp
@@ -93,7 +95,7 @@ async fn send(request: reqwest::RequestBuilder) -> Result<(reqwest::StatusCode, 
 /// The error for a non-success answer, the same for every verb: the engine's message when that is
 /// all the body says (`{"error":"…"}`, with or without the API's `code`), else the body as it came,
 /// which keeps any other field (`reason`, say) for the renderer.
-fn engine_error(status: reqwest::StatusCode, body: &str) -> String {
+fn engine_error(status: crate::engine_http::StatusCode, body: &str) -> String {
     let message = match serde_json::from_str::<JsonValue>(body) {
         Ok(JsonValue::Object(o)) if o.keys().all(|k| k == "error" || k == "code") => {
             o.get("error").and_then(|e| e.as_str()).map(String::from)
@@ -111,7 +113,7 @@ fn engine_error(status: reqwest::StatusCode, body: &str) -> String {
 }
 
 /// A whole answer as JSON, or the error it means.
-fn engine_json(status: reqwest::StatusCode, body: &str) -> Result<JsonValue, String> {
+fn engine_json(status: crate::engine_http::StatusCode, body: &str) -> Result<JsonValue, String> {
     if !status.is_success() {
         return Err(engine_error(status, body));
     }
@@ -136,7 +138,7 @@ async fn post_json_long(url: &str, body: &JsonValue) -> Result<JsonValue, String
 }
 
 async fn post_json_with_client(
-    client: &reqwest::Client,
+    client: &crate::engine_http::Client,
     url: &str,
     body: &JsonValue,
 ) -> Result<JsonValue, String> {
@@ -2340,7 +2342,7 @@ async fn engine_icon_data_url(url: String) -> Result<String, String> {
     }
     let mime = resp
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(crate::engine_http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("image/png")
         .to_string();
@@ -3344,7 +3346,7 @@ pub(crate) fn urlencoding(s: &str) -> String {
 #[cfg(test)]
 mod request_shape_tests {
     use super::{engine_error, engine_json, query_string, urlencoding};
-    use reqwest::StatusCode;
+    use crate::engine_http::StatusCode;
 
     #[test]
     fn a_query_encodes_its_values_and_leaves_out_what_has_none() {

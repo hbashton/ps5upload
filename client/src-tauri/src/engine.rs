@@ -575,13 +575,13 @@ fn port_of(url: &str) -> u16 {
 }
 
 /// Probe the readiness endpoint. Returns true if the engine answers 200.
-async fn probe(url: &str, client: &reqwest::Client) -> bool {
+async fn probe(url: &str, client: &crate::engine_http::Client) -> bool {
     probe_detail(url, client).await.is_ok()
 }
 
 /// Like `probe`, but says why it failed, so a readiness timeout can report
 /// "connection refused" vs "timed out" vs a proxy error instead of nothing.
-async fn probe_detail(url: &str, client: &reqwest::Client) -> Result<(), String> {
+async fn probe_detail(url: &str, client: &crate::engine_http::Client) -> Result<(), String> {
     let u = format!("{url}{READINESS_PROBE}");
     match client
         .get(&u)
@@ -597,7 +597,7 @@ async fn probe_detail(url: &str, client: &reqwest::Client) -> Result<(), String>
 
 /// The client the sidecar's own probes use. Panics only where
 /// `reqwest::Client::new()` (which this replaces) would have panicked too.
-fn engine_probe_client() -> reqwest::Client {
+fn engine_probe_client() -> crate::engine_http::Client {
     engine_client_builder()
         .build()
         .expect("failed to build engine probe HTTP client")
@@ -614,7 +614,7 @@ fn engine_probe_client() -> reqwest::Client {
 ///
 /// Robust against the engine not implementing /api/version yet
 /// (returns false, which is correct behavior).
-async fn engine_version_matches(url: &str, client: &reqwest::Client) -> bool {
+async fn engine_version_matches(url: &str, client: &crate::engine_http::Client) -> bool {
     let expected = env!("CARGO_PKG_VERSION");
     let u = format!("{url}/api/version");
     let resp = match client
