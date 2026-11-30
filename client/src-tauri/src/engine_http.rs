@@ -120,7 +120,7 @@ impl RequestBuilder {
     fn new(
         method: &str,
         url: &str,
-        inner: frakt::RequestBuilder,
+        inner: Result<frakt::RequestBuilder, frakt::Error>,
         timeout: Option<std::time::Duration>,
     ) -> Self {
         Self {
@@ -128,7 +128,7 @@ impl RequestBuilder {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
-            inner: Ok(inner),
+            inner: inner.map_err(Error::from_network),
             timeout,
         }
     }
