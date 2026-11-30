@@ -10,6 +10,9 @@ name: ios
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/ios-native-engine-http
 
 permissions:
   contents: read
