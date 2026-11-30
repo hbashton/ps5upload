@@ -13676,6 +13676,124 @@ pub struct EngineConfig {
     /// from `PS5UPLOAD_ALLOW_IP` (comma-separated IPs or CIDR ranges). Lets
     /// remote desktop clients reach the `/api/*` surface when self-hosting.
     pub allow_ips: Vec<AllowRule>,
+    /// Publish the router for native in-process callers instead of making them open a loopback
+    /// socket back into this server. Mobile Tauri commands use this; the WebView still uses HTTP.
+    pub in_process: bool,
+}
+
+static IN_PROCESS_ROUTER: std::sync::RwLock<Option<Router>> = std::sync::RwLock::new(None);
+
+/// One request to the mobile engine from native code in the same process.
+///
+/// The renderer continues to use the engine's HTTP listener. Rust commands on iOS use this
+/// request shape to dispatch directly to the same Axum router, avoiding a native TCP connection
+/// back to 127.0.0.1.
+pub struct InProcessRequest {
+    /// HTTP method, such as `GET` or `POST`.
+    pub method: String,
+    /// Absolute engine URL or origin-form request target, including its query string.
+    pub uri: String,
+    /// HTTP headers as UTF-8 name/value pairs.
+    pub headers: Vec<(String, String)>,
+    /// Request body bytes.
+    pub body: Vec<u8>,
+}
+
+/// An HTTP response returned by the in-process engine router.
+pub struct InProcessResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: axum::body::Body,
+}
+
+impl InProcessResponse {
+    /// HTTP status code.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Response headers as UTF-8 name/value pairs.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// Consume the body as bytes.
+    pub async fn bytes(self) -> std::result::Result<Vec<u8>, String> {
+        axum::body::to_bytes(self.body, usize::MAX)
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Consume the body as a stream of byte chunks.
+    pub fn into_stream(
+        self,
+    ) -> std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = std::result::Result<Vec<u8>, String>> + Send + 'static>,
+    > {
+        Box::pin(futures_util::StreamExt::map(
+            self.body.into_data_stream(),
+            |result| {
+                result
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|error| error.to_string())
+            },
+        ))
+    }
+}
+
+/// Dispatch an HTTP request to the running in-process engine without opening a TCP connection.
+///
+/// This is for native mobile commands only. Requests receive loopback `ConnectInfo`, preserving
+/// the same loopback guard behavior as requests that arrive on the server socket.
+pub async fn dispatch_in_process(request: InProcessRequest) -> anyhow::Result<InProcessResponse> {
+    use tower::ServiceExt;
+
+    let app = IN_PROCESS_ROUTER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("in-process engine router is not ready"))?;
+    let parsed_uri: axum::http::Uri = request.uri.parse()?;
+    let target = parsed_uri
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/");
+    let method = axum::http::Method::from_bytes(request.method.as_bytes())?;
+    let mut builder = axum::http::Request::builder().method(method).uri(target);
+    if let Some(authority) = parsed_uri.authority() {
+        builder = builder.header(axum::http::header::HOST, authority.as_str());
+    }
+    for (name, value) in request.headers {
+        builder = builder.header(name, value);
+    }
+    if !request.body.is_empty() {
+        builder = builder.header(
+            axum::http::header::CONTENT_LENGTH,
+            request.body.len().to_string(),
+        );
+    }
+    let mut request = builder.body(axum::body::Body::from(request.body))?;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+    let response = app.oneshot(request).await?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect();
+    Ok(InProcessResponse {
+        status,
+        headers,
+        body: response.into_body(),
+    })
 }
 
 /// Core server entry. Builds the router, binds, and serves until
@@ -13888,6 +14006,11 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
         host_guard::base_path(),
         queue_api::QueueState::from_env(),
     );
+    if cfg.in_process {
+        *IN_PROCESS_ROUTER
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(app.clone());
+    }
     // Mirror to stdout (terminal users) AND the engine.log ring
     // (post-mortem diagnosis from the desktop shell once the
     // terminal is closed). Printed only once the bind has succeeded:
@@ -13972,6 +14095,11 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
         })
         .await
     };
+    if cfg.in_process {
+        *IN_PROCESS_ROUTER
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
     // Whatever is still held on the router goes before the process does (nothing held: at once).
     join_net::nat::release_all().await;
     let running = running_job_count(&jobs_at_stop);
@@ -15492,6 +15620,7 @@ pub async fn run_cli() {
         parent_watch: true,
         exit_on_error: true,
         allow_ips,
+        in_process: false,
     })
     .await;
 }
@@ -15509,6 +15638,7 @@ pub async fn serve_in_process(bind: &str, ps5_addr: String) -> anyhow::Result<()
         parent_watch: false,
         exit_on_error: false,
         allow_ips: Vec::new(),
+        in_process: true,
     })
     .await
 }

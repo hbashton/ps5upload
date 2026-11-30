@@ -5063,6 +5063,7 @@ dependencies = [
  "futures-util",
  "glob",
  "hidapi",
+ "http",
  "image",
  "jni 0.21.1",
  "jpegxr",

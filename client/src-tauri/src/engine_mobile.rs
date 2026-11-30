@@ -352,23 +352,21 @@ pub fn set_url(_url: String) -> String {
     url().to_string()
 }
 
-/// The app is back in front: if the engine has stopped answering, listen again.
+/// The app is back in front: refresh the listener or restart the server task.
 ///
-/// iOS can reclaim a suspended app's listening sockets (seen by others; not yet measured on an
-/// iPhone here), and every renderer call goes through this one. A running engine only gets a new
-/// listener; one whose server ended is started again.
+/// iOS can reclaim a suspended app's listening socket. Native health probes dispatch through the
+/// in-process router, so a running engine gets a fresh listener on every foreground resume.
 pub async fn check_listener(app: AppHandle) {
     if !STARTED_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if serving() {
-        if let Err(e) = probe().await {
-            log_line(&format!(
-                "not answering after resume ({e}); listening again"
-            ));
-            ps5upload_engine::rebind_in_process();
-            let _ = confirm_answering(&app, "after resume").await;
-        }
+        // Native probes now dispatch into the router in-process, so they cannot tell
+        // whether iOS reclaimed the separate TCP listener while the app was suspended.
+        // Rebind it on every foreground resume; this leaves the engine task and its routes up.
+        log_line("app resumed; refreshing the engine listener");
+        ps5upload_engine::rebind_in_process();
+        let _ = confirm_answering(&app, "after resume").await;
     } else {
         log_line("not running after resume; starting it again");
         spawn_serve(&app);

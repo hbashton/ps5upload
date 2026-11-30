@@ -3,11 +3,8 @@
 //! `commands/` call these whichever of the two is compiled in.
 
 /// The engine is local, so desktop requests must bypass environment proxies.
-/// On iOS use Apple's NSURLSession transport. iOS release-mode apps have
-/// reported errno 65 from raw-socket HTTP clients while system HTTP works;
-/// NSURLSession was used as a workaround in a closely related report. The
-/// PS5Upload failure is to loopback, so this remains a targeted mitigation
-/// until it is confirmed on a device.
+/// iOS native commands dispatch directly to the in-process router; only the
+/// WebView and external PS5 connections use IP networking.
 #[cfg(not(target_os = "ios"))]
 pub fn engine_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().no_proxy()
@@ -20,139 +17,370 @@ pub type Client = reqwest::Client;
 #[cfg(not(target_os = "ios"))]
 pub use reqwest::header;
 
-/// iOS engine transport backed by NSURLSession through Frakt's Foundation backend.
+/// iOS requests to the in-process engine dispatch to Axum directly. Other
+/// requests (for example release checks and downloads) continue through NSURLSession.
 #[cfg(target_os = "ios")]
-pub struct ClientBuilder(frakt::ClientBuilder);
+pub struct ClientBuilder {
+    inner: frakt::ClientBuilder,
+    timeout: Option<std::time::Duration>,
+}
 
 #[cfg(target_os = "ios")]
 impl ClientBuilder {
     pub fn timeout(self, timeout: std::time::Duration) -> Self {
-        Self(self.0.timeout(timeout))
+        Self {
+            inner: self.inner.timeout(timeout),
+            timeout: Some(timeout),
+        }
     }
 
     pub fn connect_timeout(self, timeout: std::time::Duration) -> Self {
-        Self(self.0.connect_timeout(timeout))
+        Self {
+            inner: self.inner.connect_timeout(timeout),
+            timeout: self.timeout,
+        }
     }
 
     pub fn build(self) -> Result<Client, Error> {
-        self.0.build().map(|inner| Client { inner })
+        self.inner
+            .build()
+            .map(|inner| Client {
+                inner,
+                timeout: self.timeout,
+            })
+            .map_err(Error::from_network)
     }
 }
 
 #[cfg(target_os = "ios")]
 pub fn engine_client_builder() -> ClientBuilder {
-    ClientBuilder(frakt::Client::builder())
+    ClientBuilder {
+        inner: frakt::Client::builder(),
+        timeout: None,
+    }
 }
 
 #[cfg(target_os = "ios")]
 pub struct Client {
     inner: frakt::Client,
+    timeout: Option<std::time::Duration>,
 }
 
 #[cfg(target_os = "ios")]
 impl Client {
     pub fn get(&self, url: impl AsRef<str>) -> RequestBuilder {
-        RequestBuilder {
-            inner: self.inner.get(url.as_ref()),
-        }
+        RequestBuilder::new(
+            "GET",
+            url.as_ref(),
+            self.inner.get(url.as_ref()),
+            self.timeout,
+        )
     }
 
     pub fn post(&self, url: impl AsRef<str>) -> RequestBuilder {
-        RequestBuilder {
-            inner: self.inner.post(url.as_ref()),
-        }
+        RequestBuilder::new(
+            "POST",
+            url.as_ref(),
+            self.inner.post(url.as_ref()),
+            self.timeout,
+        )
     }
 
     pub fn put(&self, url: impl AsRef<str>) -> RequestBuilder {
-        RequestBuilder {
-            inner: self.inner.put(url.as_ref()),
-        }
+        RequestBuilder::new(
+            "PUT",
+            url.as_ref(),
+            self.inner.put(url.as_ref()),
+            self.timeout,
+        )
     }
 
     pub fn delete(&self, url: impl AsRef<str>) -> RequestBuilder {
-        RequestBuilder {
-            inner: self.inner.delete(url.as_ref()),
-        }
+        RequestBuilder::new(
+            "DELETE",
+            url.as_ref(),
+            self.inner.delete(url.as_ref()),
+            self.timeout,
+        )
     }
 }
 
 #[cfg(target_os = "ios")]
 pub struct RequestBuilder {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
     inner: Result<frakt::RequestBuilder, Error>,
+    timeout: Option<std::time::Duration>,
 }
 
 #[cfg(target_os = "ios")]
 impl RequestBuilder {
+    fn new(
+        method: &str,
+        url: &str,
+        inner: frakt::RequestBuilder,
+        timeout: Option<std::time::Duration>,
+    ) -> Self {
+        Self {
+            method: method.to_string(),
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            inner: Ok(inner),
+            timeout,
+        }
+    }
+
     pub fn header(
         mut self,
         name: impl TryInto<frakt::http::HeaderName>,
         value: impl Into<String>,
     ) -> Self {
-        self.inner = self.inner.and_then(|request| request.header(name, value));
+        let name = match name.try_into() {
+            Ok(name) => name,
+            Err(_) => {
+                self.inner = Err(Error::InvalidHeader);
+                return self;
+            }
+        };
+        let value = value.into();
+        self.headers
+            .push((name.as_str().to_string(), value.clone()));
+        self.inner = self
+            .inner
+            .and_then(|request| request.header(name, value).map_err(Error::from_network));
         self
     }
 
     pub fn json(mut self, value: impl serde::Serialize) -> Self {
-        self.inner = self.inner.and_then(|request| request.json(value));
+        match serde_json::to_vec(&value) {
+            Ok(body) => {
+                if !self
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                {
+                    self = self.header(frakt::http::header::CONTENT_TYPE, "application/json");
+                }
+                self = self.body(body);
+            }
+            Err(error) => self.inner = Err(Error::Serialize(error.to_string())),
+        }
         self
     }
 
-    pub fn body(mut self, body: impl Into<frakt::Body>) -> Self {
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        let body = body.into();
+        self.body = body.clone();
         self.inner = self.inner.map(|request| request.body(body));
         self
     }
 
     pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
         self.inner = self.inner.map(|request| request.timeout(timeout));
         self
     }
 
     pub async fn send(self) -> Result<Response, Error> {
-        // reqwest exposes HTTP error statuses as ordinary responses by
-        // default; Frakt opts into errors by default. Keep the engine API's
-        // existing status/body handling consistent with reqwest.
-        self.inner?
+        if is_in_process_engine_url(&self.url) {
+            let request = ps5upload_engine::InProcessRequest {
+                method: self.method,
+                uri: self.url,
+                headers: self.headers,
+                body: self.body,
+            };
+            let dispatch = ps5upload_engine::dispatch_in_process(request);
+            let inner = match self.timeout {
+                Some(timeout) => tokio::time::timeout(timeout, dispatch)
+                    .await
+                    .map_err(|_| Error::Timeout)?,
+                None => dispatch.await,
+            }
+            .map_err(|error| Error::Dispatch(error.to_string()))?;
+            return Ok(Response::from_in_process(inner));
+        }
+
+        // Keep NSURLSession for non-engine URLs. iOS commands also use this
+        // client for update metadata and package downloads.
+        let inner = self
+            .inner?
             .error_for_status(false)
             .send()
             .await
-            .map(|inner| Response { inner })
+            .map_err(Error::from_network)?;
+        Ok(Response::from_network(inner))
     }
+}
+
+#[cfg(target_os = "ios")]
+fn is_in_process_engine_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<http::Uri>() else {
+        return false;
+    };
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let engine_port = std::env::var("PS5UPLOAD_ENGINE_PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+        .unwrap_or(19113);
+    uri.port_u16() == Some(engine_port)
+}
+
+#[cfg(target_os = "ios")]
+enum ResponseBody {
+    InProcess(ps5upload_engine::InProcessResponse),
+    Network(frakt::Response),
 }
 
 #[cfg(target_os = "ios")]
 pub struct Response {
-    inner: frakt::Response,
+    body: ResponseBody,
+    status: StatusCode,
+    headers: frakt::http::HeaderMap,
 }
 
 #[cfg(target_os = "ios")]
 impl Response {
+    fn from_in_process(inner: ps5upload_engine::InProcessResponse) -> Self {
+        let status =
+            StatusCode::from_u16(inner.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut headers = frakt::http::HeaderMap::new();
+        for (name, value) in inner.headers() {
+            if let (Ok(name), Ok(value)) = (
+                frakt::http::HeaderName::from_bytes(name.as_bytes()),
+                frakt::http::HeaderValue::from_str(value),
+            ) {
+                headers.append(name, value);
+            }
+        }
+        Self {
+            body: ResponseBody::InProcess(inner),
+            status,
+            headers,
+        }
+    }
+
+    fn from_network(inner: frakt::Response) -> Self {
+        let status = inner.status();
+        let headers = inner.headers().clone();
+        Self {
+            body: ResponseBody::Network(inner),
+            status,
+            headers,
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
-        self.inner.status()
+        self.status
     }
 
     pub fn headers(&self) -> &frakt::http::HeaderMap {
-        self.inner.headers()
+        &self.headers
     }
 
     pub async fn text(self) -> Result<String, Error> {
-        self.inner.text().await
+        match self.body {
+            ResponseBody::InProcess(inner) => {
+                String::from_utf8(inner.bytes().await.map_err(Error::Dispatch)?)
+                    .map_err(|error| Error::Decode(error.to_string()))
+            }
+            ResponseBody::Network(inner) => inner.text().await.map_err(Error::from_network),
+        }
     }
 
     pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
-        self.inner.json().await
+        match self.body {
+            ResponseBody::InProcess(inner) => {
+                serde_json::from_slice(&inner.bytes().await.map_err(Error::Dispatch)?)
+                    .map_err(|error| Error::Decode(error.to_string()))
+            }
+            ResponseBody::Network(inner) => inner.json().await.map_err(Error::from_network),
+        }
     }
 
     pub async fn bytes(self) -> Result<Vec<u8>, Error> {
-        self.inner.bytes().await.map(|bytes| bytes.to_vec())
+        match self.body {
+            ResponseBody::InProcess(inner) => inner.bytes().await.map_err(Error::Dispatch),
+            ResponseBody::Network(inner) => inner
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .map_err(Error::from_network),
+        }
     }
 
-    pub fn bytes_stream(self) -> frakt::ResponseStream {
-        self.inner.stream()
+    pub fn bytes_stream(
+        self,
+    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, Error>> + Send + 'static>>
+    {
+        use futures_util::StreamExt;
+        match self.body {
+            ResponseBody::InProcess(inner) => Box::pin(
+                inner
+                    .into_stream()
+                    .map(|result| result.map_err(Error::Dispatch)),
+            ),
+            ResponseBody::Network(inner) => Box::pin(inner.stream().map(|result| {
+                result
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(Error::from_network)
+            })),
+        }
     }
 }
 
 #[cfg(target_os = "ios")]
-pub use frakt::Error;
+#[derive(Debug)]
+pub enum Error {
+    InvalidHeader,
+    Serialize(String),
+    Dispatch(String),
+    Decode(String),
+    Timeout,
+    Network(frakt::Error),
+}
+
+#[cfg(target_os = "ios")]
+impl Error {
+    fn from_network(error: frakt::Error) -> Self {
+        match error {
+            frakt::Error::Timeout => Self::Timeout,
+            error => Self::Network(error),
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidHeader => f.write_str("invalid HTTP header"),
+            Self::Serialize(error) => write!(f, "request JSON serialization failed: {error}"),
+            Self::Dispatch(error) => write!(f, "in-process engine request failed: {error}"),
+            Self::Decode(error) => write!(f, "engine response decode failed: {error}"),
+            Self::Timeout => f.write_str("engine request timed out"),
+            Self::Network(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Network(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(target_os = "ios")]
 pub type StatusCode = frakt::http::StatusCode;
 #[cfg(target_os = "ios")]
