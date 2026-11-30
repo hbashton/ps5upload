@@ -1,0 +1,138 @@
+# Unsigned iPhone build (.ipa) of the mobile app, for sideloading (AltStore, Sideloadly,
+# Signulous, ...). No Apple developer account is involved: the IPA is built with --no-sign and
+# the sideloading tool signs it with the user's own Apple ID. The engine runs inside the app
+# (src/engine_mobile.rs), as on Android. Adapted from the iOS work in a community fork
+# (Ralfmalph/ps5upload, branch codex/ios-signulous).
+#
+# Build an unsigned iPhone IPA for the source branch under test.
+name: build-ios-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/ios-native-engine-http
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  payload:
+    name: payload (ELF for the app bundle)
+    runs-on: ubuntu-24.04
+    # 50: the converter's Docker toolchain is built here when engine-ci's cache of it is gone.
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      # make payload embeds the console web page, built from client/.
+      - name: Install client deps (console web page)
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+      - name: Install payload toolchain
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          sudo bash scripts/install-llvm-apt.sh 22
+          bash scripts/ci-apt.sh clang-22 llvm-22-dev lld-22 unzip python3
+      - name: Install pinned PS5 Payload SDK
+        run: sudo env PS5_SDK_INSTALL_DIR=/opt/ps5-payload-sdk bash scripts/install-ps5-sdk.sh
+      # The converter the helper carries, as publish.yml's build-payload builds it, so this test
+      # build's helper is the release's. Toolchain image from engine-ci's cache when there is one.
+      - name: Restore the converter's toolchain image
+        id: convert-image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/convert-toolchain.tar
+          key: ${{ runner.os }}-${{ runner.arch }}-convert-toolchain-${{ hashFiles('payload/convert/Dockerfile', 'payload/convert/prepare-rust-std.py', 'scripts/ps5-sdk.env') }}
+      - name: Load the converter's toolchain image
+        if: steps.convert-image.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/convert-toolchain.tar"
+      - name: Build the converter (make console-convert)
+        timeout-minutes: 20
+        env:
+          DOCKER_BUILDKIT: 1
+        run: make console-convert
+      - name: Build payload
+        env:
+          PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+          LLVM_CONFIG: /usr/bin/llvm-config-22
+          CONVERT_REQUIRED: 1
+        run: |
+          make payload
+          gzip -t payload/ps5upload.elf.gz payload/installer/ps5upload-installer.elf.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ios-payload
+          path: |
+            payload/ps5upload.elf.gz
+            payload/installer/ps5upload-installer.elf.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  iphone:
+    name: iPhone (unsigned arm64 .ipa)
+    needs: payload
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ios-payload
+          path: payload
+      - name: Sync version from VERSION
+        run: node scripts/update-version.js
+      - name: Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          command -v xcodegen || brew install xcodegen
+          command -v pod || brew install cocoapods
+      - name: Install client deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+      # gen/apple is generated, not committed (like gen/android).
+      - name: Generate the iOS project
+        working-directory: client
+        run: npx tauri ios init --ci
+      - name: PS5Upload icons into the Xcode project
+        run: bash scripts/release/ios-postinit-patch.sh
+      - name: Build the unsigned IPA
+        working-directory: client
+        run: npx tauri ios build --ci --target aarch64 --no-sign
+      - name: Check and collect the IPA
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          python3 scripts/release/verify-ios-ipa.py "dist/PS5Upload-${version}-ios-unsigned.ipa"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: PS5Upload-ios-unsigned
+          path: dist/PS5Upload-*-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
