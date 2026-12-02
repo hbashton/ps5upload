@@ -168,6 +168,89 @@ pub async fn engine_url_get() -> Result<String, String> {
     Ok(engine::url().to_string())
 }
 
+/// One renderer fetch to the iOS app's own engine, dispatched through its Axum router instead of
+/// making WKWebView open a loopback TCP connection back into the same process.
+#[cfg(target_os = "ios")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineFetchReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_base64: String,
+}
+
+#[cfg(target_os = "ios")]
+#[tauri::command]
+pub async fn engine_fetch(
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body_base64: Option<String>,
+) -> Result<EngineFetchReply, String> {
+    use base64::Engine as _;
+    use futures_util::StreamExt;
+
+    const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+    let requested: http::Uri = url
+        .parse()
+        .map_err(|e| format!("invalid engine request URL: {e}"))?;
+    let current: http::Uri = engine::url()
+        .parse()
+        .map_err(|e| format!("invalid in-app engine URL: {e}"))?;
+    if requested.scheme_str() != Some("http")
+        || requested.host() != current.host()
+        || requested.port_u16() != current.port_u16()
+    {
+        return Err("iOS engine bridge only accepts this app's local engine URL".into());
+    }
+
+    let body = body_base64
+        .map(|body| {
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .map_err(|e| format!("invalid engine request body: {e}"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(format!(
+            "iOS engine request exceeds the {} MiB IPC limit",
+            MAX_REQUEST_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let response = ps5upload_engine::dispatch_in_process(ps5upload_engine::InProcessRequest {
+        method,
+        uri: url,
+        headers,
+        body,
+    })
+    .await
+    .map_err(|e| format!("in-process engine request failed: {e:#}"))?;
+    let status = response.status();
+    let headers = response.headers().to_vec();
+    let mut stream = response.into_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("reading engine response failed: {e}"))?;
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "iOS engine response exceeds the {} MiB IPC limit",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(EngineFetchReply {
+        status,
+        headers,
+        body_base64: base64::engine::general_purpose::STANDARD.encode(body),
+    })
+}
+
 /// What the shell can measure about an engine the app cannot reach: is it answering, is the
 /// sidecar process alive, is its port held, is its program on disk. Works when the engine is
 /// down, which is the one time the engine's own health scan cannot run.

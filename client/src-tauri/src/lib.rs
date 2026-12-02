@@ -371,6 +371,8 @@ pub fn run() {
             // FileSystem/Hardware surfaces.
             commands::engine_url_set,
             commands::engine_url_get,
+            #[cfg(target_os = "ios")]
+            commands::engine_fetch,
             commands::engine_diagnose,
             commands::engine_restart,
             commands::engine_running_work,

@@ -5,10 +5,13 @@
  */
 // First: stand-ins for what an older WebKit lacks (lib/polyfills), before any other module runs.
 import "./lib/polyfills";
+import { installIosEngineFetch } from "./lib/iosEngineFetch";
 import { installNativePad } from "./lib/nativePad";
 import { isTauriEnv } from "./lib/tauriEnv";
 import { preloadSharedPrefs } from "./lib/sharedPrefs";
 
+// iOS WebView calls to the app's own engine go through Tauri IPC, not loopback HTTP.
+installIosEngineFetch();
 // The Android app forwards controllers from the first moment the page exists.
 installNativePad();
 // The Linux app reads controllers itself, for a WebKitGTK whose Gamepad API sees none.
